@@ -1,0 +1,476 @@
+name: UniXNU 27 kernel v9
+run-name: v9 sheng 27 / ${{ inputs.host }} / ${{ inputs.mode }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: macOS runner (Intel is experimental)
+        type: choice
+        required: true
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-26
+      mode:
+        description: Run compiler checks only or continue to the kernel build
+        type: choice
+        required: true
+        default: kernel
+        options:
+          - kernel
+          - probe
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unixnu-sheng-kernel-27
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    name: sheng iPadOS 27 / ${{ inputs.host }} / ${{ inputs.mode }}
+    # Only route to the two GitHub-hosted labels, even for API dispatches.
+    if: (inputs.host == 'macos-26-intel' || inputs.host == 'macos-26') && (inputs.mode == 'probe' || inputs.mode == 'kernel')
+    runs-on: ${{ inputs.host == 'macos-26-intel' && 'macos-26-intel' || 'macos-26' }}
+    timeout-minutes: ${{ inputs.mode == 'probe' && 10 || 120 }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      OUT: UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - name: Probe Xcode, native compiler and arm64e cross-compiler
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          df -h .
+          printf '%s\n' /Applications/Xcode*.app
+          tmp=$(mktemp -d "$RUNNER_TEMP/sheng.XXXXXX")
+          echo 'int main(void) { return 0; }' > "$tmp/native.c"
+          echo 'int sample(int n) { return n + 1; }' > "$tmp/target.c"
+          chosen=''
+          # Match the pinned project's preferred Xcode when the runner has it.
+          for app in /Applications/Xcode_26.6.app /Applications/Xcode_26.*.app /Applications/Xcode.app /Applications/Xcode_*.app; do
+            [[ -d "$app/Contents/Developer" ]] || continue
+            export DEVELOPER_DIR="$app/Contents/Developer"
+            echo "Checking $app"
+            if xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version &&
+               xcrun --sdk macosx clang "$tmp/native.c" -o "$tmp/native" && "$tmp/native" &&
+               xcrun --sdk iphoneos clang -arch arm64e -mkernel -ffreestanding -c "$tmp/target.c" -o "$tmp/arm.o" &&
+               xcrun lipo "$tmp/arm.o" -verify_arch arm64e; then
+              chosen="$DEVELOPER_DIR"
+              break
+            fi
+          done
+          if [[ -z "$chosen" ]]; then
+            echo '::error::No installed Xcode passed the host and arm64e probes. See the compiler messages above.'
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$chosen" >> "$GITHUB_ENV"
+          {
+            echo '### Host and arm64e compiler probe passed'
+            echo '~~~'
+            uname -m
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            file "$tmp/arm.o"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up binary package manager
+        if: inputs.mode == 'kernel'
+        uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39
+        timeout-minutes: 5
+        with:
+          init-shell: none
+          generate-run-shell: false
+
+      - name: Select LLVM and prepare prebuilt tools
+        if: inputs.mode == 'kernel'
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          real_brew=$(command -v brew)
+          prefix=$(brew --prefix)
+          tools="$RUNNER_TEMP/sheng-tools"
+          bin="$RUNNER_TEMP/sheng-bin"
+          mkdir -p "$bin"
+          llvm=''
+          for item in "$prefix/opt/llvm@20" "$prefix/opt/llvm" "$prefix"/opt/llvm@*; do
+            if [[ -x "$item/bin/llvm-objcopy" && -x "$item/bin/llvm-nm" ]] &&
+               "$item/bin/llvm-objcopy" --version >/dev/null && "$item/bin/llvm-nm" --version >/dev/null; then
+              llvm="$item"
+              break
+            fi
+          done
+          packages=(dtc=1.7.2 bison)
+          for cmd in unifdef ninja cmake; do
+            command -v "$cmd" >/dev/null || packages+=("$cmd")
+          done
+          if [[ -z "$llvm" ]]; then
+            packages+=(llvm-tools=20)
+            llvm="$tools"
+          fi
+          echo "LLVM prefix is $llvm"
+          micromamba create -y -p "$tools" --override-channels -c conda-forge "${packages[@]}"
+          # Make only the requested utilities visible. Keep Apple's clang, ld and SDK.
+          for exe in "$llvm"/bin/llvm-* "$tools"/bin/{dtc,fdtget,fdtput,bison,unifdef,ninja,cmake}; do
+            if [[ -f "$exe" && -x "$exe" ]]; then
+              ln -s "$exe" "$bin/$(basename "$exe")"
+            fi
+          done
+          # Scope the versioned LLVM prefix to this job. Several sheng scripts
+          # query the unversioned formula directly, even with llvm-objcopy on PATH.
+          cat > "$bin/brew" <<'SH'
+          #!/bin/bash
+          if [[ "$#" == 2 && "$1" == --prefix && "$2" == llvm ]]; then
+            printf '%s\n' "$SHENG_LLVM"
+          else
+            exec "$SHENG_BREW" "$@"
+          fi
+          SH
+          chmod +x "$bin/brew"
+          export SHENG_BREW="$real_brew" SHENG_LLVM="$llvm" PATH="$bin:$PATH"
+          hash -r
+          test "$(brew --prefix llvm)" = "$llvm"
+          test "$(brew --prefix)" = "$prefix"
+          for cmd in clang xcodebuild make ninja cmake unifdef dtc fdtget fdtput bison llvm-objcopy llvm-nm; do
+            command -v "$cmd" || { echo "::error::Missing $cmd"; exit 1; }
+          done
+          llvm-objcopy --version
+          dtc --version
+          bison --version
+          echo '/dts-v1/; / { model = "sheng"; };' > "$RUNNER_TEMP/test.dts"
+          dtc -I dts -O dtb -o "$RUNNER_TEMP/test.dtb" "$RUNNER_TEMP/test.dts"
+          test "$(fdtget -t s "$RUNNER_TEMP/test.dtb" / model)" = sheng
+          echo 'int sample(int n) { return n + 1; }' > "$RUNNER_TEMP/probe.c"
+          xcrun --sdk iphoneos clang -arch arm64e -mkernel -ffreestanding -c "$RUNNER_TEMP/probe.c" -o "$RUNNER_TEMP/probe.o"
+          llvm-objcopy --remove-section=__DATA,__mod_init_func "$RUNNER_TEMP/probe.o" "$RUNNER_TEMP/checked.o"
+          llvm-nm "$RUNNER_TEMP/checked.o" | grep '_sample'
+          echo "SHENG_LLVM=$llvm" >> "$GITHUB_ENV"
+          echo "SHENG_BREW=$real_brew" >> "$GITHUB_ENV"
+          echo "$bin" >> "$GITHUB_PATH"
+          df -h .
+
+      - name: Get UniXNU
+        if: inputs.mode == 'kernel'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 47657585ad2b357de7d544e7bd94057d0cef6c13
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Get sheng
+        if: inputs.mode == 'kernel'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 639d6a008625ea9c47c5f1f59cc43bbc1641c5fb
+          path: UniXNU-sheng
+          submodules: recursive
+          persist-credentials: false
+
+      # Keep the driver outside the board checkout: unixnu refreshes its submodules.
+      - name: Get Ath12kWifi with PCIe MRRS support
+        if: inputs.mode == 'kernel'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/Ath12kWifi
+          ref: a42666a38d745bab523720a522efb577ba6616ab
+          path: Ath12kWifi-mrrs
+          persist-credentials: false
+
+      - name: Verify Wi-Fi ABI before XNU build
+        if: inputs.mode == 'kernel'
+        shell: bash
+        run: |
+          set -euo pipefail
+          wifi="$GITHUB_WORKSPACE/Ath12kWifi-mrrs"
+          expected='a42666a38d745bab523720a522efb577ba6616ab'
+          test "$(git -C "$wifi" rev-parse HEAD)" = "$expected"
+          for input in include/nw_abi.h include/nw_control_endpoint.h tools/fetch-sources.sh tools/prepare.sh tools/sources.txt; do
+            if [[ ! -s "$wifi/$input" ]]; then
+              echo "::error::Missing pinned Wi-Fi input: $input"
+              exit 1
+            fi
+          done
+          builder=UniXNU-sheng/scripts/build-gop-legacy-display-27.py
+          grep -Fq "os.environ.get('ATH12K_WIFI_DIR')" "$builder"
+          grep -Fq "'scripts/build-ath12k-wifi.py', WIFI," "$builder"
+          # Match the type and assignment at WifiProbe.cpp:1225 using the actual driver header.
+          xcrun --sdk iphoneos clang++ -arch arm64e -std=gnu++17 -ffreestanding -fsyntax-only \
+            -I"$wifi/include" -x c++ - <<'CPP'
+          #include "nw_abi.h"
+          static_assert(sizeof(nw_board::pci_mrrs) == sizeof(uint16_t), "unexpected MRRS type");
+          void check_board(nw_board &board, uint32_t mrrs) {
+              board.pci_mrrs = static_cast<uint16_t>(mrrs);
+          }
+          CPP
+          echo "Verified nw_board::pci_mrrs at $expected"
+          echo "ATH12K_WIFI_DIR=$wifi" >> "$GITHUB_ENV"
+
+      - name: Get UEFI sources only (no nested submodules)
+        if: inputs.mode == 'kernel'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: e0dcc1144a02979a356271fa620bddb945475460
+          path: uefi-sheng
+          submodules: false
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        if: inputs.mode == 'kernel'
+        with:
+          python-version: '3.12'
+
+      - name: Guard macOS-only keyboard logging and test both branches
+        if: inputs.mode == 'kernel'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, subprocess
+          path = Path('UniXNU-sheng/package/KeyboardProbe.cpp')
+          original = path.read_bytes()
+          if hashlib.sha256(original).hexdigest() != '1adfe809adcbf53e25e45bdbdf8fb6c2d1e41afb7b4700ffbbc08ded0bb9c1c6':
+              raise SystemExit('Unexpected KeyboardProbe.cpp revision; review the macOS guard')
+          source = original.decode('utf-8')
+          decl = next(line for line in source.splitlines() if line.startswith('static const char kClamshellLog[] KEYBOARD_CONST = '))
+          guard = '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX'
+          call = 'IOLog(kClamshellLog,'
+          if source.count('kClamshellLog') != 2 or source.count(call) != 1 or source[:source.index(call)].rfind(guard) <= source[:source.index(call)].rfind('#endif'):
+              raise SystemExit('Unexpected clamshell logging references')
+          protected = guard + '\n' + decl + '\n#endif'
+          patched = source.replace(decl, protected, 1)
+          # Isolate the actual declaration and macro for a fast warning-as-error check.
+          macro = source[source.rindex(guard, 0, source.index(decl)):source.index('static const char kLidLog[]')]
+          probe = macro + protected + '\n' + guard + '\nconst char *keyboard_log() { return kClamshellLog; }\n#endif\n'
+          for label, flags in [('iPadOS', ['-DXNU_TARGET_OS_IOS=1']), ('macOS', ['-DXNU_TARGET_OS_OSX=1'])]:
+              subprocess.run(['xcrun', 'clang++', '-x', 'c++', '-std=gnu++2b', '-Wall', '-Wextra', '-Werror',
+                              '-Wunused-const-variable', '-fsyntax-only', *flags, '-'], input=probe, text=True, check=True)
+              print(label + ' keyboard log declaration test passed')
+          path.write_bytes(patched.encode('utf-8'))
+          PY
+
+      - name: Check pinned keyboard input for the display archive
+        if: inputs.mode == 'kernel'
+        working-directory: UniXNU-sheng
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          # The kernel archive needs only the keyboard MCU image from this section.
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, subprocess, tempfile
+          name = 'nanosic/MCU_Upgrade.bin'
+          digest = '9eb7213603474d926d3af1124d3c14d63cbfc58ea2f7f7d9fedc088093fd63c5'
+          source = 'https://raw.githubusercontent.com/ianchb/sheng-firmware/2c1e2729a085c7f0470c855d236e49455c4601f0/'
+          manifest = Path('proprietary-files.txt').read_text().splitlines()
+          if '@fetch ' + source not in manifest or name + '|' + digest not in manifest:
+              raise SystemExit('Unexpected keyboard firmware manifest')
+          dest = Path('.cache/firmware') / name
+          if not dest.exists():
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              with tempfile.TemporaryDirectory(dir=dest.parent) as scratch:
+                  candidate = Path(scratch) / 'keyboard.bin'
+                  subprocess.run(['curl', '--fail', '--silent', '--show-error', '--location', '--proto', '=https',
+                                  '--retry', '2', '--max-time', '60', '--output', str(candidate), source + name], check=True)
+                  if hashlib.sha256(candidate.read_bytes()).hexdigest() != digest:
+                      raise SystemExit('Keyboard firmware SHA-256 mismatch')
+                  candidate.replace(dest)
+          if hashlib.sha256(dest.read_bytes()).hexdigest() != digest:
+              raise SystemExit('Cached keyboard firmware SHA-256 mismatch')
+          print('Keyboard MCU input matches the device manifest')
+          PY
+
+      - name: Verify board, kernel configuration and locked SoC
+        if: inputs.mode == 'kernel'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, tomllib
+          device = pathlib.Path('UniXNU-sheng')
+          board = tomllib.loads((device / 'board.toml').read_text())
+          lock = tomllib.loads((device / 'unixnu.lock').read_text())
+          os_name = 'ipados-27.0.1-24A446'
+          config = 'sheng_ipados27_defconfig'
+          assert board['board']['name'] == 'sheng'
+          assert board['board']['os_profile'] == os_name
+          assert board['package']['defconfig'][os_name] == config
+          assert (device / 'configs' / config).is_file()
+          assert lock['source']['sm8550']['commit'] == '2dc650ca76ae38715cd0712e60a44b14fe251745'
+          print(os_name, config)
+          PY
+
+      - name: Align sheng scheduler and startup patch contexts
+        if: inputs.mode == 'kernel'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+          import subprocess
+          import tempfile
+
+          arch = pathlib.Path('UniXNU/profiles/arch/arm64e/patches/xnu/series')
+          device = pathlib.Path('UniXNU-sheng/patches/xnu-12377')
+          startup = device / 'sheng-startup-failure-log.patch'
+          prerequisite = 'arm64-ui-critical-tg-ageout.patch'
+          destination = pathlib.Path('UniXNU/patches/xnu-12377') / prerequisite
+          revision = '06e5e42eb704cb53c72668173b0d83ea636bb691'
+          url = f'https://raw.githubusercontent.com/UniXNU/UniXNU/{revision}/patches/xnu-12377/{prerequisite}'
+
+          def checked(name, data, expected):
+              actual = hashlib.sha256(data).hexdigest()
+              if actual != expected:
+                  raise SystemExit(f'{name}: unexpected SHA-256 {actual}; check the pinned revisions')
+              return data
+
+          ordered = checked(arch, arch.read_bytes(), 'fa850fb3767fdf7ce0451a74ea0b46a232ba01118d794846b71703c03da9adbe')
+          checked('board series', (device / 'series').read_bytes(), '4eb31be0109eea80710da86ac0c54186d368a3703c78178465688d2d5aae8cea')
+          checked('Prime CPU', (device / 'sheng-edge-prime-cpu.patch').read_bytes(), '42222aa76cc418711a0a345d2b1983902a6195a34d26a7c0e9ef918cdf0d0bc2')
+          original = checked(startup, startup.read_bytes(), '8de0a88adb005b92ec6f52846fc13d6776b97c99f348688c17c3db75ee7877f3')
+          # Change only unchanged context lines. Preserve the instrumentation and data-mount code.
+          old = b' #else\n \tint data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);\n #endif\n'
+          new = b' #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT\n \tboot_progress_stage("Data mount enter");\n \tint data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);\n'
+          if original.count(old) != 1 or destination.exists():
+              raise SystemExit('Unexpected patch context; refusing to modify this tree')
+          corrected = checked('adjusted startup context', original.replace(old, new), 'bc594cd65cac44bcb62a9ad8baf74360e1a4472ffb7c5be865c087878e761e62')
+          with tempfile.TemporaryDirectory() as tmp:
+              source = pathlib.Path(tmp) / prerequisite
+              subprocess.run(['curl','--fail','--silent','--show-error','--location','--proto','=https',
+                              '--retry','3','--max-time','60','--output',str(source),url],check=True)
+              delta = checked(prerequisite, source.read_bytes(), '5bf59c31c9af15fca3cd4b47c186d584757d2d2124dcdaa7faf68d718af70707')
+          destination.write_bytes(delta)
+          arch.write_bytes(ordered.rstrip(b'\n') + b'\n../../../../../patches/xnu-12377/' + prerequisite.encode() + b'\n')
+          startup.write_bytes(corrected)
+          print('Verified scheduler prerequisite and adjusted startup context; no device patches skipped.')
+          PY
+
+      - name: Include the GENI SPI controller for the sheng touch driver
+        if: inputs.mode == 'kernel'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json, subprocess, tomllib
+          board = Path('UniXNU-sheng/board.toml')
+          raw = board.read_bytes()
+          if hashlib.sha256(raw).hexdigest() != 'afc9a41ad3b9b29029999acd01d0fd577073ba9372105e16e1c762fce423b59b':
+              raise SystemExit('Unexpected sheng board.toml revision')
+          root = Path('UniXNU')
+          catalog = tomllib.loads((root / 'components.toml').read_text())['component']
+          spec = next(c for c in catalog if c['id'] == 'QcomGeniSpi')
+          spi = root / 'drivers/QcomGeniSpi'
+          if spec['path'] != 'drivers/QcomGeniSpi' or spec['build_stage'] != 'embedded':
+              raise SystemExit('Unexpected SPI build recipe')
+          for rel in ['GeniSpi.h','GeniSpi.c']:
+              if not (spi / rel).is_file():
+                  raise SystemExit(f'Missing {spi / rel}, check recursive submodule checkout')
+          rev = subprocess.check_output(['git','-C',str(spi),'rev-parse','HEAD'],text=True).strip()
+          if rev != spec['revision'] or rev != 'eac47baefe6a5d2368a70351e6ad1b6361bedbe2':
+              raise SystemExit(f'Unexpected QcomGeniSpi revision {rev}')
+          text = raw.decode('utf-8')
+          before = tomllib.loads(text)
+          profile = 'ipados-27.0.1-24A446'
+          if before['board']['os_profile'] != profile or 'components' in before['os_overrides'][profile]:
+              raise SystemExit('Check the effective iPadOS 27 component list')
+          names = before['components']['include']
+          marker = '["components"]\n"include" = ' + json.dumps(names)
+          if text.count(marker) != 1 or 'QcomGeniSpi' in names:
+              raise SystemExit('Unexpected component list')
+          names.append('QcomGeniSpi')
+          updated = text.replace(marker, '["components"]\n"include" = ' + json.dumps(names), 1)
+          if tomllib.loads(updated) != before:
+              raise SystemExit('Unexpected board settings changed')
+          board.write_bytes(updated.encode('utf-8'))
+          print(f'Enabled embedded QcomGeniSpi {rev} for sheng iPadOS 27')
+          PY
+
+      - name: Resolve dependencies and select iPadOS 27
+        if: inputs.mode == 'kernel'
+        working-directory: UniXNU-sheng
+        run: |
+          set -euo pipefail
+          bash scripts/package.sh --os 27 --uefi ../uefi-sheng --check
+          test -s "../$OUT/.config"
+
+      - name: Verify touch inputs in the assembled build tree
+        if: inputs.mode == 'kernel'
+        run: |
+          set -euo pipefail
+          (cd UniXNU && python3 unixnu tree -D ../UniXNU-sheng --os 27 --uefi ../uefi-sheng)
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          tree = Path(os.environ['OUT']) / 'tree'
+          for name in ('GeniSpi.h','GeniSpi.c'):
+              rel = Path('drivers/QcomGeniSpi') / name
+              staged = tree / rel
+              if not staged.is_file() or not staged.samefile(Path('UniXNU') / rel):
+                  raise SystemExit(f'Expected the selected SPI module at {staged}')
+              print(staged, '->', staged.resolve())
+          for name in ('NvtProtocol.h','NvtProtocol.c','NvtTouchCore.h','NvtTouchCore.c'):
+              path = Path('UniXNU-sheng/drivers/ShengNovatekTouch') / name
+              if not path.is_file():
+                  raise SystemExit(f'Missing touch input {path}')
+          print('Touch inputs verified before the XNU build')
+          PY
+
+      - name: Compile and prelink XNU
+        if: inputs.mode == 'kernel'
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$ATH12K_WIFI_DIR" = "$GITHUB_WORKSPACE/Ath12kWifi-mrrs"
+          test "$(git -C "$ATH12K_WIFI_DIR" rev-parse HEAD)" = 'a42666a38d745bab523720a522efb577ba6616ab'
+          python3 unixnu build kernel -D ../UniXNU-sheng --os 27 --uefi ../uefi-sheng
+
+      - name: Verify the kernel output
+        if: inputs.mode == 'kernel'
+        run: |
+          set -euo pipefail
+          image="$OUT/kernel/kernel.macho"
+          test -s "$image"
+          file "$image"
+          file -b "$image" | grep -qi 'Mach-O'
+          {
+            echo '### sheng · iPadOS 27.0.1 (24A446)'
+            echo 'Kernel built and prelinked. Boot and userdata images were not built.'
+            echo '```'
+            file "$image"
+            shasum -a 256 "$image"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Print first compiler errors on failure
+        if: failure() && inputs.mode == 'kernel'
+        run: |
+          df -h .
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re
+          root = Path(os.environ['OUT'])
+          files = [*root.glob('tree/build/sheng-source-drivers/*.log'), *root.glob('logs/*.log'), *root.glob('tree/build/xnu/fileset-reference/*/*-build.log')]
+          error = re.compile(r'fatal error:|error:|undefined symbols|library not found|no space left|no such file|compilation failed', re.I)
+          for path in sorted(files, key=lambda p:p.stat().st_mtime, reverse=True)[:6]:
+              count = 0
+              with path.open(errors='replace') as f:
+                  for line in f:
+                      if not error.search(line) or re.search(r'https?://|authorization|token|secret|password',line,re.I):
+                          continue
+                      print(f'[{path.name}] {line.strip()[:400]}')
+                      count += 1
+                      if count >= 5:
+                          break
+          PY
