@@ -1,0 +1,410 @@
+name: UniXNU 27 kernel v15
+run-name: v15 sheng 27 / ${{ inputs.host }} / ${{ inputs.mode }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: macOS runner (Intel is experimental)
+        type: choice
+        required: true
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-26
+      mode:
+        description: Run compiler checks only or continue to the kernel build
+        type: choice
+        required: true
+        default: kernel
+        options:
+          - kernel
+          - probe
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unixnu-sheng-kernel-27
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    name: sheng iPadOS 27 / ${{ inputs.host }} / ${{ inputs.mode }}
+    # Only route to the two GitHub-hosted labels, even for API dispatches.
+    if: (inputs.host == 'macos-26-intel' || inputs.host == 'macos-26') && (inputs.mode == 'probe' || inputs.mode == 'kernel')
+    runs-on: ${{ inputs.host == 'macos-26-intel' && 'macos-26-intel' || 'macos-26' }}
+    timeout-minutes: ${{ inputs.mode == 'probe' && 10 || 120 }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      UNIXNU_PAGE_SIZE: '16384'
+      SHENG_RAM_GB: '12'
+      UNIXNU_GPU_BACKEND: native
+      NATIVE_METAL_DIR: ${{ github.workspace }}/NativeMetal
+      UNIXNU_NATIVEMETAL_DIR: ${{ github.workspace }}/NativeMetal
+      OUT: UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - name: Probe Xcode, native compiler and arm64e cross-compiler
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          df -h .
+          printf '%s\n' /Applications/Xcode*.app
+          tmp=$(mktemp -d "$RUNNER_TEMP/sheng.XXXXXX")
+          echo 'int main(void) { return 0; }' > "$tmp/native.c"
+          echo 'int sample(int n) { return n + 1; }' > "$tmp/target.c"
+          chosen=''
+          # Match the pinned project's preferred Xcode when the runner has it.
+          for app in /Applications/Xcode_26.6.app /Applications/Xcode_26.*.app /Applications/Xcode.app /Applications/Xcode_*.app; do
+            [[ -d "$app/Contents/Developer" ]] || continue
+            export DEVELOPER_DIR="$app/Contents/Developer"
+            echo "Checking $app"
+            if xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version &&
+               xcrun --sdk macosx clang "$tmp/native.c" -o "$tmp/native" && "$tmp/native" &&
+               xcrun --sdk iphoneos clang -arch arm64e -mkernel -ffreestanding -c "$tmp/target.c" -o "$tmp/arm.o" &&
+               xcrun lipo "$tmp/arm.o" -verify_arch arm64e; then
+              chosen="$DEVELOPER_DIR"
+              break
+            fi
+          done
+          if [[ -z "$chosen" ]]; then
+            echo '::error::No installed Xcode passed the host and arm64e probes. See the compiler messages above.'
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$chosen" >> "$GITHUB_ENV"
+          {
+            echo '### Host and arm64e compiler probe passed'
+            echo '~~~'
+            uname -m
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            file "$tmp/arm.o"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up binary package manager
+        if: inputs.mode == 'kernel'
+        uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39
+        timeout-minutes: 5
+        with:
+          init-shell: none
+          generate-run-shell: false
+
+      - name: Select LLVM and prepare prebuilt tools
+        if: inputs.mode == 'kernel'
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          real_brew=$(command -v brew)
+          prefix=$(brew --prefix)
+          tools="$RUNNER_TEMP/sheng-tools"
+          bin="$RUNNER_TEMP/sheng-bin"
+          mkdir -p "$bin"
+          llvm=''
+          for item in "$prefix/opt/llvm@20" "$prefix/opt/llvm" "$prefix"/opt/llvm@*; do
+            if [[ -x "$item/bin/llvm-objcopy" && -x "$item/bin/llvm-nm" ]] &&
+               "$item/bin/llvm-objcopy" --version >/dev/null && "$item/bin/llvm-nm" --version >/dev/null; then
+              llvm="$item"
+              break
+            fi
+          done
+          packages=(dtc=1.7.2 bison)
+          for cmd in unifdef ninja cmake zstd; do
+            command -v "$cmd" >/dev/null || packages+=("$cmd")
+          done
+          if ! command -v pkg-config >/dev/null && ! command -v pkgconf >/dev/null; then
+            packages+=(pkg-config)
+          fi
+          # Kernel-only job: FAT volume utilities belong in the later payload job.
+          if [[ -z "$llvm" ]]; then
+            packages+=(llvm-tools=20)
+            llvm="$tools"
+          fi
+          echo "LLVM prefix is $llvm"
+          printf 'Required packages: %s\n' "${packages[*]}"
+          micromamba create -y -p "$tools" --override-channels -c conda-forge "${packages[@]}"
+          # Make only the requested utilities visible. Keep Apple's clang, ld and SDK.
+          for exe in "$llvm"/bin/llvm-* "$tools"/bin/{dtc,fdtget,fdtput,bison,unifdef,ninja,cmake,zstd,pkg-config,pkgconf}; do
+            if [[ -f "$exe" && -x "$exe" ]]; then
+              ln -s "$exe" "$bin/$(basename "$exe")"
+            fi
+          done
+          # Scope the versioned LLVM prefix to this job. Several sheng scripts
+          # query the unversioned formula directly, even with llvm-objcopy on PATH.
+          cat > "$bin/brew" <<'SH'
+          #!/bin/bash
+          if [[ "$#" == 2 && "$1" == --prefix && "$2" == llvm ]]; then
+            printf '%s\n' "$SHENG_LLVM"
+          else
+            exec "$SHENG_BREW" "$@"
+          fi
+          SH
+          chmod +x "$bin/brew"
+          export SHENG_BREW="$real_brew" SHENG_LLVM="$llvm" PATH="$bin:$PATH"
+          hash -r
+          test "$(brew --prefix llvm)" = "$llvm"
+          test "$(brew --prefix)" = "$prefix"
+          for cmd in clang xcodebuild make ninja cmake unifdef dtc fdtget fdtput bison zstd llvm-objcopy llvm-nm; do
+            command -v "$cmd" || { echo "::error::Missing $cmd"; exit 1; }
+          done
+          llvm-objcopy --version
+          dtc --version
+          bison --version
+          echo '/dts-v1/; / { model = "sheng"; };' > "$RUNNER_TEMP/test.dts"
+          dtc -I dts -O dtb -o "$RUNNER_TEMP/test.dtb" "$RUNNER_TEMP/test.dts"
+          test "$(fdtget -t s "$RUNNER_TEMP/test.dtb" / model)" = sheng
+          echo 'int sample(int n) { return n + 1; }' > "$RUNNER_TEMP/probe.c"
+          xcrun --sdk iphoneos clang -arch arm64e -mkernel -ffreestanding -c "$RUNNER_TEMP/probe.c" -o "$RUNNER_TEMP/probe.o"
+          llvm-objcopy --remove-section=__DATA,__mod_init_func "$RUNNER_TEMP/probe.o" "$RUNNER_TEMP/checked.o"
+          llvm-nm "$RUNNER_TEMP/checked.o" | grep '_sample'
+          echo "SHENG_LLVM=$llvm" >> "$GITHUB_ENV"
+          echo "SHENG_BREW=$real_brew" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$tools/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "$bin" >> "$GITHUB_PATH"
+          df -h .
+
+      - name: Install Rust 1.98.0 and rust-src for NativeMetal
+        if: inputs.mode == 'kernel'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$RUNNER_TEMP/rustup-init.sh"
+            sh "$RUNNER_TEMP/rustup-init.sh" -y --profile minimal --default-toolchain 1.98.0 --component rust-src
+          fi
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup default 1.98.0
+          rustc --version
+          cargo --version
+          rustup component list --installed --toolchain 1.98.0 | grep -Fx rust-src
+          echo "UNIXNU_RUST_TOOLCHAIN=1.98.0" >> "$GITHUB_ENV"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Get UniXNU
+        if: inputs.mode == 'kernel'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 5bb44887521c316c5a902a720c4595838be56db2
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Get sheng
+        if: inputs.mode == 'kernel'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 6631a6b9ad063570ea3c3b8713d7563d2e016755
+          path: UniXNU-sheng
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Get NativeMetal (candidate at the time of sheng package 109)
+        if: inputs.mode == 'kernel'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 91d38c1edbcd3bb5493a34fad80163f6ed2f1b9b
+          path: NativeMetal
+          persist-credentials: false
+
+      - name: Get UEFI sources only (no nested submodules)
+        if: inputs.mode == 'kernel'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 5ab39e04dc2a06476681588376efde1631f2bb33
+          path: uefi-sheng
+          submodules: false
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        if: inputs.mode == 'kernel'
+        with:
+          python-version: '3.12'
+
+      - name: Verify 24A446 board, SoC, prelink and component pins
+        if: inputs.mode == 'kernel'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess, tomllib
+          from pathlib import Path
+          def revision(folder):
+              return subprocess.check_output(['git','-C',folder,'rev-parse','HEAD'], text=True).strip()
+          def check(ok, msg):
+              if not ok: raise SystemExit(msg)
+          pins = {
+              'UniXNU-sheng':'6631a6b9ad063570ea3c3b8713d7563d2e016755',
+              'UniXNU':'5bb44887521c316c5a902a720c4595838be56db2',
+              'NativeMetal':'91d38c1edbcd3bb5493a34fad80163f6ed2f1b9b',
+              'uefi-sheng':'5ab39e04dc2a06476681588376efde1631f2bb33',
+              'UniXNU/kits/XnuPrelink':'6f4a567bdff9003046382b5b005df9044e24b931',
+              'UniXNU-sheng/drivers/Ath12kWifi':'b5c542ab11c9341020e7ce4a008fe51d8c6d308c',
+          }
+          for folder, expected in pins.items():
+              check(revision(folder)==expected, 'Unexpected checkout: '+folder)
+          device = Path('UniXNU-sheng')
+          board = tomllib.loads((device/'board.toml').read_text())
+          lock = tomllib.loads((device/'unixnu.lock').read_text())['source']
+          profile = 'ipados-27.0.1-24A446'
+          check(board['board']['name']=='sheng' and board['board']['os_profile']==profile,'Wrong board or OS')
+          check(board['arch']['page_size']==16384, 'Expected 16K CPU page size')
+          check(board['kernel']['defconfig']=='sheng_ipados27_defconfig','Wrong kernel profile')
+          check(lock['sm8550']['commit']=='507be685956d29a7e0f256f44547b732618c5375','Wrong SoC source')
+          check(lock['xnu']['commit']=='ac9718fb1af618d5ce8678d0dc6e8a58f252216f','Wrong XNU source')
+          cfg = (device/'configs/sheng_ipados27_defconfig').read_text()
+          check('CONFIG_XNU_ARM64_16K_PAGES=y' in cfg.splitlines() and '-Os' in cfg,'Expected upstream 16K and size flags')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:
+              print('### V15: kernel-only test, not a boot image',file=summary)
+              print('Device and UEFI from sheng #109; framework and NativeMetal are time-matched candidates, not verified run pins.',file=summary)
+              for folder,rev in pins.items(): print(f'- {folder}: {rev}',file=summary)
+          PY
+
+      - name: Check Ath12k inputs using the pinned device driver
+        if: inputs.mode == 'kernel'
+        timeout-minutes: 18
+        working-directory: UniXNU-sheng/drivers/Ath12kWifi
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          bash tools/fetch-sources.sh
+          bash tools/fetch-sources.sh --check
+
+      - name: Prepare native 16K profile - no firmware build or Data seed
+        if: inputs.mode == 'kernel'
+        working-directory: UniXNU-sheng
+        run: |
+          set -euo pipefail
+          bash scripts/package.sh --os 27 --ram 12gb --page-size 16k --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --check
+          test -s "../$OUT/.config"
+          grep -Fx 'CONFIG_XNU_ARM64_16K_PAGES=y' "../$OUT/.config"
+          grep -E '^CONFIG_XNU_EXTRA_CFLAGS=.*-Os' "../$OUT/.config"
+          df -h .
+
+      - name: Compile and prelink XNU - upstream layout checks intact
+        if: inputs.mode == 'kernel'
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 unixnu build kernel -D ../UniXNU-sheng --os 27 --gpu-backend native --uefi ../uefi-sheng
+
+      - name: Report prelink layout and overlap without uploading system files
+        if: always() && inputs.mode == 'kernel'
+        run: |
+          python3 - <<'PY'
+          import os, re, struct
+          from pathlib import Path
+          root = Path(os.environ['OUT'])
+          lines=[]
+          native = root/'tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf'
+          if native.is_file():
+              with native.open('rb') as f:
+                  head=f.read(32)
+                  if len(head)==32 and head[:4]==bytes.fromhex('cffaedfe'):
+                      count, limit=struct.unpack_from('<II',head,16)
+                      for _ in range(min(count,4096)):
+                          data=f.read(8)
+                          if len(data)!=8: break
+                          cmd,size=struct.unpack('<II',data)
+                          if not 8<=size<=min(limit,16777216): break
+                          limit-=size
+                          body=f.read(size-8)
+                          if cmd==25 and len(body)>=64:
+                              name=body[:16].rstrip(b'\0').decode('ascii','replace')
+                              if name in ('__TEXT','__TEXT_EXEC','__KLD','__DATA','__DATA_CONST'):
+                                  vmaddr,vmsize,fileoff,filebytes=struct.unpack_from('<QQQQ',body,16)
+                                  lines.append(f'{name}: vmaddr={vmaddr:#x}, vmsize={vmsize:#x}, file={filebytes:#x}')
+          log=root/'logs/prelink.log'
+          if log.is_file():
+              detail=log.read_text(errors='replace')
+              if 'Native code would collide with collection data' in detail:
+                  lines.append('PRELINK COLLISION: no usable image')
+                  match=re.search(r'code_end=(0x[0-9a-fA-F]+)\s*>\s*data_va=(0x[0-9a-fA-F]+)', detail)
+                  if match:
+                      end,start=(int(v,16) for v in match.groups())
+                      if end>start: lines.append(f'Overlap: {end-start} bytes ({end-start:#x})')
+                  else: lines.append('No comparable addresses in prelink log; overlap unknown')
+          else: lines.append('No prelink log; inspect the failed step above')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as out:
+              print('### Layout diagnostics',file=out)
+              for line in lines: print(line); print('- '+line,file=out)
+          PY
+
+      - name: Verify the kernel output
+        if: inputs.mode == 'kernel'
+        run: |
+          set -euo pipefail
+          image="$OUT/kernel/kernel.macho"
+          test -s "$image"
+          file "$image"
+          file -b "$image" | grep -qi 'Mach-O'
+          {
+            echo '### sheng · iPadOS 27.0.1 (24A446)'
+            echo 'Kernel built and prelinked. Boot and userdata images were not built.'
+            echo '```'
+            file "$image"
+            shasum -a 256 "$image"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report final native link symbols and referring objects
+        if: failure() && inputs.mode == 'kernel'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re
+          log = Path(os.environ['OUT']) / 'logs/kernel.log'
+          if not log.is_file():
+              print('No final kernel.log; inspect the earlier failed step')
+              raise SystemExit(0)
+          refs = {}
+          current = None
+          with log.open(errors='replace') as f:
+              for line in f:
+                  m = re.match(r'^\s*"([_A-Za-z0-9.$]+)", referenced from:', line)
+                  if m:
+                      current = m[1]
+                      refs.setdefault(current, set())
+                  elif current and line[:1].isspace():
+                      obj = re.search(r'([A-Za-z0-9_.+-]+\.o)\)?\s*$', line)
+                      if obj:
+                          refs[current].add(obj[1])
+                  else:
+                      current = None
+          print('Final kernel.log unresolved symbol count:', len(refs))
+          for key in sorted(refs):
+              print(key, '<-', ', '.join(sorted(refs[key])) or 'unknown object')
+          PY
+
+      - name: Print first compiler errors on failure
+        if: failure() && inputs.mode == 'kernel'
+        run: |
+          df -h .
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re
+          root = Path(os.environ['OUT'])
+          files = [*root.glob('tree/build/sheng-source-drivers/*.log'), *root.glob('logs/*.log'), *root.glob('tree/build/xnu/fileset-reference/*/*-build.log')]
+          error = re.compile(r'fatal error:|error:|undefined symbols|library not found|no space left|no such file|compilation failed', re.I)
+          for path in sorted(files, key=lambda p:p.stat().st_mtime, reverse=True)[:6]:
+              count = 0
+              with path.open(errors='replace') as f:
+                  for line in f:
+                      if not error.search(line) or re.search(r'https?://|authorization|token|secret|password',line,re.I):
+                          continue
+                      print(f'[{path.name}] {line.strip()[:400]}')
+                      count += 1
+                      if count >= 5:
+                          break
+          PY
